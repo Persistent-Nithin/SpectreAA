@@ -25,3 +25,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Media
+*.mp4
+*.mov
+*.avi

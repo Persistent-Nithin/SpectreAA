@@ -34,7 +34,7 @@ def _parse(raw: str) -> dict:
     return json.loads(cleaned)
 
 
-def _extract_relevant_nodes(bot_content: str, diagnosis: str) -> tuple[list[dict], list[dict]]:
+def _extract_relevant_nodes(bot_content: str, diagnosis: str, failure_category: str = "") -> tuple[list[dict], list[dict]]:
     """
     Parse the bot JSON and extract nodes relevant to the diagnosis.
     Returns (relevant_nodes, all_nodes_flat) so the caller can reference uids.
@@ -52,8 +52,43 @@ def _extract_relevant_nodes(bot_content: str, diagnosis: str) -> tuple[list[dict
     # Always include list-access patterns
     keywords.update(["list", "index", "bound", "capture", "username", "login"])
 
+    is_selector_failure = failure_category == "selector"
     all_nodes: list[dict] = []
     relevant: list[dict] = []
+
+    def _strip_blobs(attributes: list, is_selector_failure: bool) -> list:
+        """Strip uiObject blob for logic failures; for selector failures keep key selector fields."""
+        result = []
+        for attr in attributes:
+            val = attr.get("value", {})
+            if isinstance(val, dict) and "uiObject" in val:
+                ui = val.get("uiObject", {})
+                if is_selector_failure:
+                    # Decode blob and keep only the selector-relevant parts
+                    import base64
+                    blob_str = ui.get("blob", "")
+                    try:
+                        blob_data = json.loads(base64.b64decode(blob_str + "==").decode("utf-8"))
+                        props = blob_data.get("objNode", {}).get("properties", [])
+                        selector_keys = {"DOMXPath", "CSS Selector", "HTML Name", "HTML ID", "Name", "Role"}
+                        selector_props = [p for p in props if p.get("name") in selector_keys and p.get("value")]
+                        criteria = ui.get("criteria", {})
+                        readable_ui = {
+                            "controlType": ui.get("controlType", ""),
+                            "selector_properties": selector_props,
+                            "active_criteria": {k: v for k, v in criteria.items() if "True" in str(v)},
+                        }
+                    except Exception:
+                        readable_ui = {"blob": "<decode error>", "controlType": ui.get("controlType", "")}
+                    stripped_val = {k: v for k, v in val.items() if k != "uiObject"}
+                    stripped_val["uiObject"] = readable_ui
+                else:
+                    stripped_val = {k: v for k, v in val.items() if k != "uiObject"}
+                    stripped_val["uiObject"] = {"blob": "<truncated>", "controlType": ui.get("controlType", "")}
+                result.append({**attr, "value": stripped_val})
+            else:
+                result.append(attr)
+        return result
 
     def _walk(nodes: list, parent_uid: str = ""):
         for node in nodes:
@@ -69,7 +104,8 @@ def _extract_relevant_nodes(bot_content: str, diagnosis: str) -> tuple[list[dict
             # Check if any attribute value contains a keyword
             node_str = json.dumps(node).lower()
             if any(kw in node_str for kw in keywords):
-                relevant.append(node)
+                stripped_node = {**node, "attributes": _strip_blobs(node.get("attributes", []), is_selector_failure)}
+                relevant.append(stripped_node)
 
             if node.get("children"):
                 _walk(node["children"], node.get("uid", ""))
@@ -97,6 +133,14 @@ def _validate_fix(fix_entry: dict) -> str:
         # Must have uid to be re-insertable
         if "uid" not in fixed_node:
             return "fixed_node missing 'uid' field"
+
+    elif patch_mode == "tree_op":
+        if not fix_entry.get("operation"):
+            return "tree_op missing operation"
+        if not fix_entry.get("target_node_uid"):
+            return "tree_op missing target_node_uid"
+        if not isinstance(fix_entry.get("parent_node"), dict):
+            return "tree_op missing parent_node"
 
     elif patch_mode == "full_rewrite":
         rewritten = fix_entry.get("rewritten_bot", "")
@@ -139,31 +183,76 @@ Respond ONLY in valid JSON:
     return _parse(response)
 
 
+def _extract_variable_map(nodes: list) -> dict:
+    """
+    Scan all attribute values in the given nodes for AA variable expressions.
+    Returns a dict: bare_name -> list of full expressions seen.
+    e.g. {"$vlsUserNAme$": ["$vlsUserNAme[1]$", "$vlsUserNAme[2]$"]}
+    This is injected into the prompt so the LLM cannot invent placeholder names.
+    """
+    var_map: dict[str, list[str]] = {}
+    pattern = re.compile(r'\$[\w]+(?:\[\d+\])?\$')
+
+    def _scan_value(v):
+        if isinstance(v, str):
+            for m in pattern.findall(v):
+                bare = re.sub(r'\[\d+\]', '', m)
+                var_map.setdefault(bare, [])
+                if m not in var_map[bare]:
+                    var_map[bare].append(m)
+        elif isinstance(v, dict):
+            for sub in v.values():
+                _scan_value(sub)
+        elif isinstance(v, list):
+            for item in v:
+                _scan_value(item)
+
+    for node in nodes:
+        for attr in node.get("attributes", []):
+            _scan_value(attr.get("value", ""))
+    return var_map
+
+
 async def analyse_and_fix(
     diagnosis: str,
     recommended_action: str,
     candidate_files: dict,
     prior_fix: str = "",
+    failure_category: str = "",
 ) -> dict:
     # Build extracted-nodes section instead of raw file content
     files_section = ""
+    all_relevant_nodes: list[dict] = []
     for path, content in candidate_files.items():
-        relevant_nodes, all_nodes = _extract_relevant_nodes(content, diagnosis)
+        relevant_nodes, all_nodes = _extract_relevant_nodes(content, diagnosis, failure_category)
 
         if relevant_nodes:
             nodes_json = json.dumps(relevant_nodes, indent=2)
             if len(nodes_json) > _NODE_EXTRACT_CHAR_LIMIT:
                 nodes_json = nodes_json[:_NODE_EXTRACT_CHAR_LIMIT] + "\n... [truncated]"
             files_section += f"\n=== FILE: {path} (relevant nodes only) ===\n{nodes_json}\n"
+            all_relevant_nodes.extend(relevant_nodes)
         else:
             # Fallback: send first 3000 chars of file if extraction found nothing
             files_section += f"\n=== FILE: {path} (first 3000 chars) ===\n{content[:3000]}\n"
+
+    # Build variable map from all relevant nodes and inject into prompt
+    var_map = _extract_variable_map(all_relevant_nodes)
+    var_section = ""
+    if var_map:
+        lines = []
+        for bare, exprs in var_map.items():
+            if len(exprs) == 1 and exprs[0] == bare:
+                lines.append(f"  - {bare}")
+            else:
+                lines.append(f"  - {bare}  (seen as: {', '.join(exprs)})")
+        var_section = "\n=== VARIABLES FOUND IN NODES ===\nUse ONLY these variable names. Never invent new ones.\n" + "\n".join(lines) + "\n"
 
     prior_fix_section = ""
     if prior_fix:
         prior_fix_section = f"\n=== PRIOR FIX FROM KNOWLEDGE BASE ===\n{prior_fix[:1000]}\n"
 
-    prompt = _build_prompt(diagnosis, recommended_action, files_section, prior_fix_section)
+    prompt = _build_prompt(diagnosis, recommended_action, files_section, prior_fix_section, var_section)
 
     for attempt in range(_MAX_RETRIES):
         response = _client.call(
@@ -206,7 +295,7 @@ async def analyse_and_fix(
     return {"can_fix": False, "fixes": [], "explanation": "LLM failed after retries", "confidence": "Low", "caveats": []}
 
 
-def _build_prompt(diagnosis: str, recommended_action: str, files_section: str, prior_fix_section: str) -> str:
+def _build_prompt(diagnosis: str, recommended_action: str, files_section: str, prior_fix_section: str, var_section: str = "") -> str:
     return f"""You are an expert Automation Anywhere (A360) developer. A bot has failed and SpectreAI has diagnosed the issue.
 Your job: analyse the relevant .bot nodes (JSON format) and produce the minimal fix.
 
@@ -216,7 +305,7 @@ Your job: analyse the relevant .bot nodes (JSON format) and produce the minimal 
 === RECOMMENDED ACTION ===
 {recommended_action}{prior_fix_section}
 
-=== RELEVANT BOT NODES ==={files_section}
+=== RELEVANT BOT NODES ==={files_section}{var_section}
 
 === AA BOT FILE FORMAT ===
 - .bot files are JSON with "nodes": array of command objects
@@ -224,13 +313,19 @@ Your job: analyse the relevant .bot nodes (JSON format) and produce the minimal 
 - Each attribute has "name" and "value" (with "type" and actual value field)
 - List variables: "$variableName[index]$" where index is 1-based
 - For node_replace: provide the COMPLETE corrected node including its uid
+- For tree_op insert_parent: provide only the new wrapper node — Python moves the original node inside it
 
 === INSTRUCTIONS ===
 1. Identify the specific node(s) causing the failure by matching diagnosis to commandName and attribute values.
-2. For node_replace: "fixed_node" MUST be a complete JSON object with "uid" matching "target_node_uid".
-3. Set can_fix = false for: credential rotation, infra changes, data issues, unclear root cause.
-4. issue_type_label: "<App> - <Failure Type>" e.g. "OrangeHRM - List Index Out of Bounds"
-5. failure_category: list-bounds / credential / data / api / config / exception-handling / selector / unknown
+2. Choose patch_mode:
+   - node_replace: for attribute-level fixes (wrong value, wrong expression) — provide complete fixed_node
+   - tree_op: for structural fixes (wrapping a node in an if-guard) — provide operation + parent_node only, never duplicate the original node
+   - full_rewrite: last resort only
+3. For tree_op insert_parent: parent_node must have a new uuid4 uid, correct commandName/packageName, attributes in AA format, and empty children array.
+4. Set can_fix = false for: credential rotation, infra changes, data issues, unclear root cause.
+5. issue_type_label: "<App> - <Failure Type>" e.g. "OrangeHRM - List Index Out of Bounds"
+6. failure_category: list-bounds / credential / data / api / config / exception-handling / selector / unknown
+7. CRITICAL: Use ONLY the variable names listed in the VARIABLES FOUND IN NODES section above. Never invent names like "yourListVariable", "myList", "listVar" etc. When guarding a list access like $someVar[1]$, the listSize check must use the bare form $someVar$ (strip the [index] suffix). The bare form is listed in VARIABLES FOUND IN NODES.
 
 Respond ONLY in valid JSON:
 {{
@@ -239,9 +334,11 @@ Respond ONLY in valid JSON:
     {{
       "target_file": "relative/path.bot",
       "target_activity": "description of the activity being fixed",
-      "patch_mode": "node_replace|full_rewrite",
+      "patch_mode": "node_replace|tree_op|full_rewrite",
       "target_node_uid": "",
       "fixed_node": {{}},
+      "operation": "insert_parent",
+      "parent_node": {{}},
       "rewritten_bot": "",
       "commit_message": ""
     }}

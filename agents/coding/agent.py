@@ -156,6 +156,54 @@ def _replace_node_inplace(original_content: str, target_uid: str, fixed_node: di
     return patched, ""
 
 
+def _apply_tree_op(original_content: str, entry: dict) -> tuple[str, str]:
+    """
+    Apply a tree operation to bot JSON. Returns (patched_content, error).
+    Supported operations:
+      insert_parent — wrap target node inside a new parent node
+    """
+    import uuid as _uuid
+    operation = entry.get("operation", "")
+    target_uid = entry.get("target_node_uid", "")
+    if not operation or not target_uid:
+        return "", "tree_op missing operation or target_node_uid"
+
+    try:
+        bot_json = json.loads(original_content)
+    except json.JSONDecodeError as e:
+        return "", f"bot file is not valid JSON: {e}"
+
+    if operation == "insert_parent":
+        parent_node = entry.get("parent_node")
+        if not parent_node or not isinstance(parent_node, dict):
+            return "", "insert_parent missing parent_node"
+
+        # Ensure parent has a real uid
+        if not parent_node.get("uid") or "<" in parent_node.get("uid", ""):
+            parent_node["uid"] = str(_uuid.uuid4())
+        parent_node["children"] = []
+
+        found = [False]
+
+        def _insert(nodes: list) -> bool:
+            for i, node in enumerate(nodes):
+                if node.get("uid") == target_uid:
+                    parent_node["children"] = [node]
+                    nodes[i] = parent_node
+                    found[0] = True
+                    return True
+                if _insert(node.get("children", [])):
+                    return True
+            return False
+
+        if not _insert(bot_json.get("nodes", [])):
+            return "", f"node with uid '{target_uid}' not found"
+
+        return json.dumps(bot_json, separators=(",", ":")), ""
+
+    return "", f"unsupported tree_op operation '{operation}'"
+
+
 def _apply_fix_entry(
     entry: dict, candidate_files: dict, repo_full_name: str, branch_name: str
 ) -> tuple:
@@ -182,6 +230,21 @@ def _apply_fix_entry(
             repo_full_name, branch_name, target_file, patched_content, commit_msg
         )
         log.info(f"node_replace patch committed to {target_file} (uid={target_uid})")
+        return True, ""
+
+    elif patch_mode == "tree_op":
+        original_content = candidate_files.get(target_file)
+        if not original_content:
+            return False, f"content of {target_file} not available"
+
+        patched_content, err = _apply_tree_op(original_content, entry)
+        if err:
+            return False, err
+
+        commit_file_to_branch(
+            repo_full_name, branch_name, target_file, patched_content, commit_msg
+        )
+        log.info(f"tree_op '{entry.get('operation')}' committed to {target_file}")
         return True, ""
 
     elif patch_mode == "full_rewrite" and entry.get("rewritten_bot"):
@@ -219,17 +282,16 @@ async def fix(input: FixIn) -> FixOut:
     # ── 2. Duplicate check ────────────────────────────────────────────────────
     existing_url = check_duplicate(repo_full_name, input.process_name)
     if existing_url:
-        log.info(f"Duplicate found — skipping: {existing_url}")
+        log.info(f"Duplicate PR found — returning existing: {existing_url}")
         return FixOut(
-            fixed=False,
+            process_name=input.process_name,
+            repo=repo_full_name,
             pr_url=existing_url,
-            repo_full_name=repo_full_name,
-            branch_name="",
             files_changed=[],
-            fix_description="Duplicate — existing PR/issue found",
+            fix_description="Duplicate — existing PR already open.",
             llm_confidence="",
             is_duplicate=True,
-            message=f"Duplicate found: {existing_url}",
+            message=f"An open SpectreAI PR already exists for this process: {existing_url}",
         )
 
     # ── 3. Fetch file listing ─────────────────────────────────────────────────
@@ -279,6 +341,7 @@ async def fix(input: FixIn) -> FixOut:
                     input.recommended_action,
                     candidate_files,
                     prior_fix=prior_fix,
+                    failure_category=input.issue_type,
                 )
             except Exception as e:
                 log.error(f"LLM fix analysis failed: {e}")
@@ -324,6 +387,7 @@ async def fix(input: FixIn) -> FixOut:
                     patch_results = []
                     for entry in fixes:
                         target_file = entry.get("target_file", "")
+                        target_uid = entry.get("target_node_uid", "")
                         patched, skip_reason = _apply_fix_entry(
                             entry, candidate_files, repo_full_name, branch_name
                         )
@@ -338,7 +402,7 @@ async def fix(input: FixIn) -> FixOut:
                                 "patch_mode": entry.get("patch_mode", ""),
                                 "patched": patched,
                                 "skip_reason": skip_reason,
-                                "target_node_uid": entry.get("target_node_uid", ""),
+                                "target_node_uid": target_uid,
                                 "fixed_node": entry.get("fixed_node", {}),
                                 "rewritten_bot": entry.get("rewritten_bot", ""),
                                 "commit_message": entry.get("commit_message", ""),
@@ -505,7 +569,12 @@ def _build_pr_body(
                 f"`{r['target_activity']}`" if r["target_activity"] else "unknown"
             )
 
-            if r["patched"] and r["patch_mode"] == "full_rewrite":
+            if r["patched"] and r["patch_mode"] in ("node_replace", "tree_op"):
+                diff_section += (
+                    f"\n#### {file_label} — {activity_label}\n"
+                    f"> Change committed — review the diff in this PR for exact changes.\n"
+                )
+            elif r["patched"] and r["patch_mode"] == "full_rewrite":
                 diff_section += (
                     f"\n#### {file_label} — {activity_label}\n"
                     f"> Full file rewrite committed — review the diff in this PR for exact changes.\n"
